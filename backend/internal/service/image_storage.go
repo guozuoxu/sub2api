@@ -126,11 +126,40 @@ func (u *ImageResultUploader) fetchImageBytes(ctx context.Context, item map[stri
 		var rawURL string
 		if err := json.Unmarshal(raw, &rawURL); err == nil {
 			if rawURL = strings.TrimSpace(rawURL); rawURL != "" {
+				if strings.HasPrefix(strings.ToLower(rawURL), "data:") {
+					return decodeImageDataURL(rawURL)
+				}
 				return u.download(ctx, rawURL)
 			}
 		}
 	}
 	return nil, "", errors.New("image item has neither b64_json nor url")
+}
+
+func decodeImageDataURL(rawURL string) ([]byte, string, error) {
+	parts := strings.SplitN(rawURL, ",", 2)
+	if len(parts) != 2 {
+		return nil, "", errors.New("invalid data URL")
+	}
+	meta := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(parts[0])), "data:")
+	if !strings.Contains(meta, ";base64") {
+		return nil, "", errors.New("data URL is not base64 encoded")
+	}
+	contentType := strings.TrimSpace(strings.SplitN(meta, ";", 2)[0])
+	if !strings.HasPrefix(contentType, "image/") {
+		contentType = "image/png"
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(parts[1]))
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("decode data URL: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, "", errors.New("data URL is empty")
+	}
+	return data, contentType, nil
 }
 
 func (u *ImageResultUploader) download(ctx context.Context, rawURL string) ([]byte, string, error) {
