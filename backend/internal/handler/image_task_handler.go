@@ -92,7 +92,8 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "streaming image requests cannot be submitted as asynchronous tasks")
 		return
 	}
-	if err := h.validateRequest(c, platform, body); err != nil {
+	executionPath, err := h.validateRequest(c, platform, body)
+	if err != nil {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -100,7 +101,7 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		return
 	}
 
-	taskCtx, recorder, cancel := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
+	taskCtx, recorder, cancel := newAsyncImageContext(c, body, executionPath, h.tasks.ExecutionTimeout())
 	task, err := h.tasks.Create(c.Request.Context(), service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
 	if err != nil {
 		cancel()
@@ -187,25 +188,33 @@ func (h *AsyncImageHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, task)
 }
 
-func (h *AsyncImageHandler) validateRequest(c *gin.Context, platform string, body []byte) error {
+func (h *AsyncImageHandler) validateRequest(c *gin.Context, platform string, body []byte) (string, error) {
+	executionPath := strings.TrimSuffix(c.Request.URL.Path, "/async")
 	if h.openAI == nil || h.openAI.gatewayService == nil {
-		return nil
+		return executionPath, nil
 	}
 	if platform == service.PlatformGrok {
 		parsed := service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body)
 		if strings.TrimSpace(parsed.Model) == "" {
-			return errors.New("model is required")
+			return "", errors.New("model is required")
 		}
-		return nil
+		return executionPath, nil
 	}
 	parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if parsed.Stream {
-		return errors.New("streaming image requests cannot be submitted as asynchronous tasks")
+		return "", errors.New("streaming image requests cannot be submitted as asynchronous tasks")
 	}
-	return nil
+	return asyncOpenAIImageExecutionPath(executionPath, parsed), nil
+}
+
+func asyncOpenAIImageExecutionPath(executionPath string, parsed *service.OpenAIImagesRequest) string {
+	if parsed == nil || parsed.IsEdits() || len(parsed.Uploads) == 0 {
+		return executionPath
+	}
+	return strings.Replace(executionPath, "/images/generations", "/images/edits", 1)
 }
 
 func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) {
@@ -258,7 +267,7 @@ func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json
 	}
 }
 
-func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc) {
+func newAsyncImageContext(c *gin.Context, body []byte, executionPath string, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc) {
 	base := context.WithoutCancel(c.Request.Context())
 	executionCtx, cancel := context.WithTimeout(base, timeoutDuration)
 	request := c.Request.Clone(executionCtx)
@@ -267,9 +276,10 @@ func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Dura
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 	request.ContentLength = int64(len(body))
-	request.URL.Path = strings.TrimSuffix(request.URL.Path, "/async")
+	request.URL.Path = executionPath
 
 	taskCtx := c.Copy()
+	taskCtx.Set(ctxKeyInboundEndpoint, NormalizeInboundEndpoint(executionPath))
 	recorder := httptest.NewRecorder()
 	recorderCtx, _ := gin.CreateTestContext(recorder)
 	taskCtx.Writer = recorderCtx.Writer
