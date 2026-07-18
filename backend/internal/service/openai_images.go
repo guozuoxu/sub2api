@@ -213,7 +213,6 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 			return nil, parseErr
 		}
 	}
-
 	applyOpenAIImagesDefaults(req)
 	if err := validateOpenAIImagesModel(req.Model); err != nil {
 		return nil, err
@@ -340,6 +339,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		fileName := strings.TrimSpace(part.FileName())
 		if fileName != "" {
 			partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
+			partContentType = normalizeOpenAIImageUploadContentType(partContentType, data)
 			if name == "mask" && len(data) > 0 {
 				req.HasMask = true
 				width, height := parseOpenAIImageDimensions(part.Header)
@@ -353,7 +353,10 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 				}
 				req.MaskUpload = &maskUpload
 			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
+			if isOpenAIImagesUploadField(name) {
+				if len(data) == 0 {
+					return fmt.Errorf("image file is empty")
+				}
 				width, height := parseOpenAIImageDimensions(part.Header)
 				req.Uploads = append(req.Uploads, OpenAIImagesUpload{
 					FieldName:   name,
@@ -434,6 +437,38 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 		return fmt.Errorf("image file is required")
 	}
 	return nil
+}
+
+func isOpenAIImagesUploadField(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "image" || name == "image[]" {
+		return true
+	}
+	if !strings.HasPrefix(name, "image[") || !strings.HasSuffix(name, "]") {
+		return false
+	}
+	index := name[len("image[") : len(name)-1]
+	if index == "" {
+		return false
+	}
+	for _, char := range index {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeOpenAIImageUploadContentType(contentType string, data []byte) string {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(contentType))
+	if err == nil && mediaType != "" && !strings.EqualFold(mediaType, "application/octet-stream") {
+		return contentType
+	}
+	detected := http.DetectContentType(data)
+	if strings.HasPrefix(strings.ToLower(detected), "image/") {
+		return detected
+	}
+	return contentType
 }
 
 func parseOpenAIImageDimensions(_ textproto.MIMEHeader) (int, int) {
